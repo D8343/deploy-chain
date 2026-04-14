@@ -1,0 +1,120 @@
+name: Rollback (Staging & Production)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Docker image tag to deploy (commit SHA)"
+        required: true
+      environment:
+        description: "Target environment (staging or prod)"
+        required: true
+        default: "prod"
+
+env:
+  IMAGE_NAME: ghcr.io/${{ github.repository }}
+
+jobs:
+  # --------------------------------------------------
+  # STAGING ROLLBACK
+  # --------------------------------------------------
+  rollback-staging:
+    if: github.event.inputs.environment == 'staging'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Rollback staging
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.EC2_STAGING_HOST }}
+          username: ${{ secrets.EC2_STAGING_USER }}
+          key: ${{ secrets.EC2_STAGING_SSH_KEY }}
+
+          script: |
+            echo "Rolling back STAGING to tag: ${{ github.event.inputs.tag }}"
+
+            docker pull $IMAGE_NAME:${{ github.event.inputs.tag }}
+
+            docker stop app || true
+            docker rm app || true
+
+            # -------------------------
+            # DATABASE MIGRATIONS (ONLY PLACE DB IS NEEDED)
+            # -------------------------
+            docker run --rm \
+              -e DATABASE_URL="${{ secrets.STAGING_DATABASE_URL }}" \
+              $IMAGE_NAME:${{ github.event.inputs.tag }} \
+              php bin/console doctrine:migrations:migrate --no-interaction
+
+            # -------------------------
+            # SYMFONY CACHE (NO DB REQUIRED)
+            # -------------------------
+            docker run --rm \
+              -e APP_ENV=prod \
+              $IMAGE_NAME:${{ github.event.inputs.tag }} \
+              php bin/console cache:clear --env=prod
+
+            docker run --rm \
+              -e APP_ENV=prod \
+              $IMAGE_NAME:${{ github.event.inputs.tag }} \
+              php bin/console cache:warmup --env=prod
+
+            # -------------------------
+            # START CONTAINER
+            # -------------------------
+            docker run -d -p 80:80 --name app \
+              -e APP_ENV=staging \
+              -e DATABASE_URL="${{ secrets.STAGING_DATABASE_URL }}" \
+              $IMAGE_NAME:${{ github.event.inputs.tag }}
+
+  # --------------------------------------------------
+  # PRODUCTION ROLLBACK
+  # --------------------------------------------------
+  rollback-prod:
+    if: github.event.inputs.environment == 'prod'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Rollback production
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.EC2_PROD_HOST }}
+          username: ${{ secrets.EC2_PROD_USER }}
+          key: ${{ secrets.EC2_PROD_SSH_KEY }}
+
+          script: |
+            echo "Rolling back PRODUCTION to tag: ${{ github.event.inputs.tag }}"
+
+            docker pull $IMAGE_NAME:${{ github.event.inputs.tag }}
+
+            docker stop app || true
+            docker rm app || true
+
+            # -------------------------
+            # DATABASE MIGRATIONS (REQUIRES DB)
+            # -------------------------
+            docker run --rm \
+              -e DATABASE_URL="${{ secrets.PROD_DATABASE_URL }}" \
+              $IMAGE_NAME:${{ github.event.inputs.tag }} \
+              php bin/console doctrine:migrations:migrate --no-interaction
+
+            # -------------------------
+            # SYMFONY CACHE (NO DB REQUIRED)
+            # -------------------------
+            docker run --rm \
+              -e APP_ENV=prod \
+              $IMAGE_NAME:${{ github.event.inputs.tag }} \
+              php bin/console cache:clear --env=prod
+
+            docker run --rm \
+              -e APP_ENV=prod \
+              $IMAGE_NAME:${{ github.event.inputs.tag }} \
+              php bin/console cache:warmup --env=prod
+
+            # -------------------------
+            # START CONTAINER
+            # -------------------------
+            docker run -d -p 80:80 --name app \
+              -e APP_ENV=prod \
+              -e DATABASE_URL="${{ secrets.PROD_DATABASE_URL }}" \
+              $IMAGE_NAME:${{ github.event.inputs.tag }}

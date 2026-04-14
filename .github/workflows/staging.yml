@@ -1,0 +1,148 @@
+name: Staging CI/CD Pipeline
+
+# --------------------------------------------------
+# TRIGGER
+# --------------------------------------------------
+# This pipeline runs automatically on every push to the staging branch.
+# It is responsible for:
+# - Running tests
+# - Running static analysis
+# - Building a Docker image
+# - Pushing the image to Docker Hub
+# - Deploying automatically to staging environment
+on:
+  push:
+    branches: ["staging"]
+
+# --------------------------------------------------
+# GLOBAL VARIABLES
+# --------------------------------------------------
+# IMAGE_NAME is the Docker Hub repository used to store built images.
+# Each image is uniquely identified by the Git commit SHA (immutable artifact).
+env:
+  IMAGE_NAME: ${{ secrets.DOCKERHUB_USERNAME }}/symfonycicd
+
+jobs:
+  # ==================================================
+  # UNIT TESTS
+  # ==================================================
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Build isolated test container (PHPUnit)
+      - name: Build test image
+        run: docker build --target test -t app:test .
+
+      # Run unit tests inside Docker
+      - name: Run tests
+        run: docker run --rm app:test
+
+  # ==================================================
+  # STATIC ANALYSIS / QUALITY
+  # ==================================================
+  quality:
+    runs-on: ubuntu-latest
+
+    strategy:
+      matrix:
+        target: [phpstan, psalm, cs]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Build image for each analysis tool
+      - name: Build quality image
+        run: docker build --target ${{ matrix.target }} -t app:${{ matrix.target }} .
+
+      # Run static analysis tool
+      - name: Run analysis
+        run: docker run --rm app:${{ matrix.target }}
+
+  # ==================================================
+  # BUILD + PUSH DOCKER IMAGE
+  # ==================================================
+  build:
+    needs: [test, quality]
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Build immutable production image tagged with Git SHA
+      - name: Build Docker image
+        run: docker build -t $IMAGE_NAME:${{ github.sha }} .
+
+      # Login to Docker Hub registry
+      - name: Login Docker Hub
+        run: echo "${{ secrets.DOCKERHUB_TOKEN }}" | docker login -u ${{ secrets.DOCKERHUB_USERNAME }} --password-stdin
+
+      # Push immutable artifact (important: no "latest" tag used)
+      - name: Push Docker image
+        run: docker push $IMAGE_NAME:${{ github.sha }}
+
+  # ==================================================
+  # DEPLOY TO STAGING
+  # ==================================================
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Deploy to staging server via SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.EC2_STAGING_HOST }}
+          username: ${{ secrets.EC2_STAGING_USER }}
+          key: ${{ secrets.EC2_STAGING_SSH_KEY }}
+
+          script: |
+
+            # --------------------------------------------------
+            # SELECT IMMUTABLE IMAGE (BASED ON COMMIT SHA)
+            # --------------------------------------------------
+            IMAGE=${{ secrets.DOCKERHUB_USERNAME }}/symfonycicd:${{ github.sha }}
+
+            echo "Deploying staging image: $IMAGE"
+
+            # --------------------------------------------------
+            # PULL IMAGE FROM DOCKER HUB
+            # --------------------------------------------------
+            docker pull $IMAGE
+
+            # --------------------------------------------------
+            # REPLACE RUNNING CONTAINER
+            # --------------------------------------------------
+            docker stop app || true
+            docker rm app || true
+
+            # -------------------------
+            # DATABASE MIGRATIONS
+            # -------------------------
+            docker run --rm \
+              -e DATABASE_URL="${{ secrets.PROD_DATABASE_URL }}" \
+              $IMAGE_NAME:${{ github.sha }} \
+              php bin/console doctrine:migrations:migrate --no-interaction
+
+            # -------------------------
+            # SYMFONY CACHE
+            # -------------------------
+            docker run --rm \
+              -e APP_ENV=prod \
+              $IMAGE_NAME:${{ github.sha }} \
+              php bin/console cache:clear --env=prod
+
+            docker run --rm \
+              -e APP_ENV=prod \
+              $IMAGE_NAME:${{ github.sha }} \
+              php bin/console cache:warmup --env=prod
+
+            # --------------------------------------------------
+            # RUN APPLICATION IN STAGING MODE
+            # --------------------------------------------------
+            docker run -d -p 80:80 --name app \
+              -e APP_ENV=staging \
+              -e DATABASE_URL="${{ secrets.STAGING_DATABASE_URL }}" \
+              $IMAGE
